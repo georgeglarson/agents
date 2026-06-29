@@ -25,9 +25,9 @@ from collections.abc import AsyncGenerator, AsyncIterable
 import pytest
 
 from livekit import rtc
-from livekit.agents import Agent, ModelSettings, TurnHandlingOptions
+from livekit.agents import Agent, LanguageCode, ModelSettings, TurnHandlingOptions
 from livekit.agents.llm.chat_context import ChatContext, ChatMessage
-from livekit.agents.stt import SpeechEvent, SpeechEventType
+from livekit.agents.stt import SpeechData, SpeechEvent, SpeechEventType
 
 from .fake_session import FakeActions, create_session, run_session
 
@@ -50,6 +50,20 @@ def redact(text: str) -> str:
     text = _SSN.sub("[US_SSN]", text)
     text = _EMAIL.sub("[EMAIL]", text)
     return text
+
+
+async def redact_transcript_events(
+    source: AsyncIterable[SpeechEvent],
+) -> AsyncGenerator[SpeechEvent, None]:
+    """Scrub the text of every transcript-bearing event before it flows downstream.
+    Covers INTERIM/PREFLIGHT/FINAL — preflight is the one that drives preemptive
+    generation on STTs that support it, so it must be scrubbed too. Non-transcript
+    events (start/end of speech, usage) pass through untouched."""
+    async for event in source:
+        if event.type in _TRANSCRIPT_EVENTS:
+            for alt in event.alternatives:
+                alt.text = redact(alt.text)
+        yield event
 
 
 class TurnHookRedactingAgent(Agent):
@@ -75,10 +89,9 @@ class SttNodeRedactingAgent(Agent):
     async def stt_node(
         self, audio: AsyncIterable[rtc.AudioFrame], model_settings: ModelSettings
     ) -> AsyncGenerator[SpeechEvent, None]:
-        async for event in Agent.default.stt_node(self, audio, model_settings):
-            if event.type in _TRANSCRIPT_EVENTS:
-                for alt in event.alternatives:
-                    alt.text = redact(alt.text)
+        async for event in redact_transcript_events(
+            Agent.default.stt_node(self, audio, model_settings)
+        ):
             yield event
 
 
@@ -156,3 +169,39 @@ async def test_on_user_turn_completed_is_clean_when_preemptive_generation_disabl
     assert "[US_SSN]" in seen and "[EMAIL]" in seen, f"redaction missing: {seen!r}"
     assert "123-45-6789" not in seen, f"RAW SSN leaked with preemptive off: {seen!r}"
     assert "jane@example.com" not in seen, f"RAW email leaked with preemptive off: {seen!r}"
+
+
+async def _aiter(events: list[SpeechEvent]) -> AsyncGenerator[SpeechEvent, None]:
+    for event in events:
+        yield event
+
+
+async def test_redact_transcript_events_scrubs_preflight_interim_and_final() -> None:
+    """Unit guard for the redaction transform: every transcript-bearing event type
+    is scrubbed — PREFLIGHT included, since it drives preemptive generation on STTs
+    that support it (audio_recognition.py:1112) — while non-transcript events pass
+    through untouched. The end-to-end test above exercises the final-transcript
+    trigger; audio_recognition reads `alternatives[0].text` identically for the
+    preflight trigger, so scrubbing it here covers that path too."""
+
+    def _raw() -> list[SpeechData]:
+        return [SpeechData(text=RAW, language=LanguageCode(""))]
+
+    source = [
+        SpeechEvent(type=SpeechEventType.START_OF_SPEECH),
+        SpeechEvent(type=SpeechEventType.INTERIM_TRANSCRIPT, alternatives=_raw()),
+        SpeechEvent(type=SpeechEventType.PREFLIGHT_TRANSCRIPT, alternatives=_raw()),
+        SpeechEvent(type=SpeechEventType.FINAL_TRANSCRIPT, alternatives=_raw()),
+    ]
+
+    out = [event async for event in redact_transcript_events(_aiter(source))]
+
+    # non-transcript event passes through untouched (no alternatives to mangle)
+    assert out[0].type == SpeechEventType.START_OF_SPEECH
+    assert out[0].alternatives == []
+
+    # interim, PREFLIGHT, and final are all scrubbed
+    for event in out[1:]:
+        assert event.alternatives[0].text == REDACTED
+        assert "123-45-6789" not in event.alternatives[0].text
+        assert "jane@example.com" not in event.alternatives[0].text
