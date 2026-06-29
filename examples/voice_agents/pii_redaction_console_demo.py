@@ -22,9 +22,11 @@ Then speak a sentence with a fake SSN, e.g. "my social security number is
 123-45-6789". The console logs each raw -> redacted swap, and the agent reads
 back only the redacted form ("[US_SSN]") — it never received the digits.
 
-The redact() / redact_transcript_events() / stt_node code below is the same as
-tests/test_pii_redaction_demo.py (which proves this hermetically), plus one log
-line here so the swap is visible in the console.
+redact_transcript_events() and the stt_node override below match
+tests/test_pii_redaction_demo.py (which proves the hook hermetically), plus one
+log line so the swap is visible. The redact() here is voice-aware: real STT emits
+numbers as spoken words and endpointing splits them across turns, which a digit-
+only regex misses (see the redactor note below).
 """
 
 import logging
@@ -51,9 +53,17 @@ logger = logging.getLogger("pii-redaction-demo")
 load_dotenv()
 
 
-# --- same redactor as tests/test_pii_redaction_demo.py ---
-_SSN = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
+# --- redactor ---
+# Voice PII is harder than text PII. The STT emits numbers as spoken WORDS
+# ("one two three"), not "123-45-6789", and endpointing can split a number across
+# turns. So we redact runs of >=3 spoken digit-words (per run, not assuming the
+# whole number lands in one string), plus any digit-formatted value in case the
+# STT does format numerals. (The hermetic test uses a digit-only redactor to prove
+# the hook placement; this one handles what real STT actually produces.)
 _EMAIL = re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b")
+_SSN = re.compile(r"\b\d{3}[-.\s]?\d{2}[-.\s]?\d{4}\b")
+_DIGIT_WORD = r"(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)"
+_SPOKEN_DIGITS = re.compile(rf"\b(?:{_DIGIT_WORD}[\s,]+){{2,}}{_DIGIT_WORD}\b", re.IGNORECASE)
 
 # transcript-bearing events whose text feeds the LLM (and any preemptive call).
 # PREFLIGHT is included: on STTs that support it, that is the event that triggers
@@ -66,8 +76,9 @@ _TRANSCRIPT_EVENTS = (
 
 
 def redact(text: str) -> str:
-    text = _SSN.sub("[US_SSN]", text)
     text = _EMAIL.sub("[EMAIL]", text)
+    text = _SPOKEN_DIGITS.sub("[US_SSN]", text)
+    text = _SSN.sub("[US_SSN]", text)
     return text
 
 
