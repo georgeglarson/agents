@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     from ..cli.tcp_console import TcpAudioInput, TcpAudioOutput
     from ..inference import LLMModels, STTModels, TTSModels
     from ..llm import mcp
+    from .transcript_transform import TranscriptTransform
     from .transcription.text_transforms import TextTransforms
 
 
@@ -149,6 +150,8 @@ class AgentSessionOptions:
     min_consecutive_speech_delay: float
     use_tts_aligned_transcript: bool | None
     tts_text_transforms: Sequence[TextTransforms] | None
+    transcript_transform: TranscriptTransform | None
+    transcript_transform_fail_open: bool
     ivr_detection: bool
     aec_warmup_duration: float | None
     session_close_transcript_timeout: float
@@ -238,6 +241,8 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
         # TTS settings
         use_tts_aligned_transcript: NotGivenOr[bool] = NOT_GIVEN,
         tts_text_transforms: NotGivenOr[Sequence[TextTransforms] | None] = NOT_GIVEN,
+        transcript_transform: NotGivenOr[TranscriptTransform | None] = NOT_GIVEN,
+        transcript_transform_fail_open: bool = False,
         min_consecutive_speech_delay: float = 0.0,
         # Misc settings
         userdata: NotGivenOr[Userdata_T] = NOT_GIVEN,
@@ -390,6 +395,10 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 if is_given(tts_text_transforms)
                 else DEFAULT_TTS_TEXT_TRANSFORMS
             ),
+            transcript_transform=(
+                transcript_transform if is_given(transcript_transform) else None
+            ),
+            transcript_transform_fail_open=transcript_transform_fail_open,
             ivr_detection=ivr_detection,
             use_tts_aligned_transcript=(
                 use_tts_aligned_transcript if is_given(use_tts_aligned_transcript) else None

@@ -38,6 +38,7 @@ from .events import (
     UserTurnExceededEvent,
     _AgentBackchannelOpportunityEvent,
 )
+from .transcript_transform import apply_to_speech_event
 from .turn import (
     TurnDetectionEvent,
     TurnDetectionMode as TurnDetectionMode,
@@ -1031,6 +1032,20 @@ class AudioRecognition:
                 )
                 await self._flush_held_transcripts(cooldown=end_cooldown)
                 # no return here to allow the new event to be processed normally
+
+        # #6050: redact/transform the transcript in place before any consumer
+        # reads it. Placed after the hold-check/flush so held events (re-emitted
+        # through this same method) transform exactly once, and before the
+        # per-type dispatch so the on_(final|interim)_transcript hooks, the
+        # _audio_* accumulation, and the commit_user_turn synthetic final all
+        # read the transformed text.
+        transcript_transform = self._session.options.transcript_transform
+        if transcript_transform is not None:
+            await apply_to_speech_event(
+                ev,
+                transcript_transform,
+                fail_open=self._session.options.transcript_transform_fail_open,
+            )
 
         has_stt_end_time = bool(
             len(ev.alternatives) > 0
