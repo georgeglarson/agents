@@ -329,6 +329,22 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
             session_close_transcript_timeout (float, optional): Seconds to wait for the
                 final STT transcript when closing the session (after audio is detached).
                 Default ``2.0`` s (independent of ``commit_user_turn``'s ``transcript_timeout``).
+            transcript_transform (TranscriptTransform, optional): Callback
+                ``(text, ctx) -> str | Awaitable[str]`` applied to every user transcript
+                before it reaches the chat context, captions, recording, logs, and the
+                LLM input, at both the STT and realtime seams. Use it to redact or rewrite
+                PII provider-independently. It runs on the transcription hot path,
+                including on interim transcripts (many per second) and, when async,
+                awaited inline on the STT pipeline; keep it fast and bounded, as there is
+                no timeout and a redactor that hangs stalls transcription. On the realtime
+                seam it covers the framework's own copies only: the provider already
+                transcribed the audio server-side and its session context is not scrubbed
+                (use mute-and-resume or provider-side redaction to keep PII off the
+                realtime vendor). Defaults to ``None`` (disabled).
+            transcript_transform_fail_open (bool, optional): When ``True``, a transform
+                that raises or returns a non-str passes the original text through
+                unchanged instead of substituting a redaction placeholder. Defaults to
+                ``False`` (fail closed, so a broken redactor never leaks the raw text).
             preemptive_generation (NotGivenOr[bool | PreemptiveGenerationOptions]): Deprecated, use turn_handling=TurnHandlingOptions(...) instead.
             min_endpointing_delay (NotGivenOr[float]): Deprecated, use turn_handling=TurnHandlingOptions(...) instead.
             max_endpointing_delay (NotGivenOr[float]): Deprecated, use turn_handling=TurnHandlingOptions(...) instead.
