@@ -17,6 +17,7 @@ drop is what actually strands the follow-up turn.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 import pytest
@@ -187,3 +188,82 @@ async def test_handoff_followup_tools_execute(caplog: pytest.LogCaptureFixture) 
         f"follow-up tool turn(s) stranded; executed={specialist.searches}; "
         f"drop-log fired {len(dropped)}x"
     )
+
+
+async def test_followup_eot_dropped_in_real_handoff_window(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Force the race deterministically and observe what the drop actually does.
+
+    ``drain()`` runs the old agent's ``on_exit`` BEFORE it pauses scheduling or detaches
+    the reused streams, and before ``AgentSession`` swaps ``_activity`` to the new
+    activity. So blocking in ``on_exit`` holds the handoff window fully open: the old
+    activity is still current, ``_new_turns_blocked`` is True, audio still routes to it.
+    A follow-up end-of-turn delivered now hits the real drop path.
+
+    What this pins (Correction 2 in the plan): the dropped turn produces **silence** —
+    no ``_user_turn_completed_atask``, no generation, the specialist never sees it. That
+    is NOT the reporter's signature (a ``generate_reply`` created, then 8-10 identical
+    tiny outputs). Evidence the EOT-drop is a real latent gap but likely a *separate*
+    bug from the loop the reporter hit.
+    """
+    release = asyncio.Event()
+    entered = asyncio.Event()
+
+    specialist = SpecialistAgent()
+
+    class HoldingRoot(RootAgent):
+        async def on_exit(self) -> None:
+            entered.set()
+            await release.wait()
+
+    root = HoldingRoot(specialist)
+
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 1.5, "transfer me", stt_delay=0.2)
+    actions.add_llm(
+        "",
+        tool_calls=[FunctionToolCall(name="transfer_to_specialist", arguments="{}", call_id="1")],
+    )
+
+    session = create_session(actions, speed_factor=5.0)
+    transcription_sync = (
+        session.output.audio._synchronizer
+        if isinstance(session.output.audio, _SyncedAudioOutput)
+        else None
+    )
+    try:
+        await session.start(root)
+        session.input.audio.push(0.1)  # type: ignore[union-attr]
+
+        # wait until the handoff is paused inside the old agent's on_exit
+        with caplog.at_level(logging.WARNING):
+            await asyncio.wait_for(entered.wait(), timeout=SESSION_TIMEOUT)
+
+            old_activity = session._activity
+            assert old_activity is not None
+            assert old_activity._new_turns_blocked is True  # window is open
+
+            before = old_activity._user_turn_completed_atask
+            # a follow-up turn lands in the window, exactly like the real AudioRecognition
+            committed = old_activity.on_end_of_turn(_eot("now search elm street"))
+
+            # the drop: consumed, but no work scheduled and nothing generated
+            assert committed is True
+            assert old_activity._user_turn_completed_atask is before
+
+            release.set()  # let the handoff finish
+
+        await asyncio.wait_for(session.drain(), timeout=SESSION_TIMEOUT)
+    finally:
+        await session.aclose()
+        if transcription_sync is not None:
+            await transcription_sync.aclose()
+
+    dropped = [r for r in caplog.records if DROP_LOG in r.message]
+    print(f"\n[real-window] drop-log fired: {len(dropped)}x")
+    print(f"[real-window] specialist.searches after handoff: {specialist.searches}")
+
+    # the follow-up was dropped during the window and never reached the new specialist
+    assert "elm street" not in specialist.searches
+    assert len(dropped) >= 1
