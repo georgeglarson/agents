@@ -52,6 +52,19 @@ def redact(text: str) -> str:
     return text
 
 
+def redact_chat_history(ctx: ChatContext) -> None:
+    """End-of-call redaction (#6050): scrub PII from messages already at rest in a
+    ChatContext, in place. Wire via JobContext.add_shutdown_callback over
+    session.history. Same context-free caveats as redact(). Only redacts the str
+    parts of ChatMessage content; FunctionCall args / FunctionCallOutput output are
+    a separate concern (a tool that returned PII) and not covered here."""
+    for item in ctx.items:
+        if isinstance(item, ChatMessage):
+            for i, part in enumerate(item.content):
+                if isinstance(part, str):
+                    item.content[i] = redact(part)
+
+
 async def redact_transcript_events(
     source: AsyncIterable[SpeechEvent],
 ) -> AsyncGenerator[SpeechEvent, None]:
