@@ -359,6 +359,75 @@ async def test_realtime_commit_error_is_logged_not_orphaned(
         await _close_test_session(session)
 
 
+# --- realtime integration (through AgentSession.start + a hermetic FakeRealtimeModel):
+#     proves the seam works end-to-end via the real wiring, symmetric with the STT
+#     behavior-1 test, and pins the documented provider-mirror limitation. ---
+
+
+def _mirror_text(rt_session: object) -> str:
+    return "\n".join(
+        item.text_content or ""
+        for item in rt_session.chat_ctx.items  # type: ignore[attr-defined]
+        if getattr(item, "type", None) == "message"
+    )
+
+
+async def test_realtime_integration_redacts_through_agent_session() -> None:
+    """End-to-end: a realtime model wired via AgentSession.start() has its server-side
+    user transcription redacted before it lands in the framework's chat context. Drives
+    the real handler registration + seam, not a direct method call."""
+    from .fake_realtime import FakeRealtimeModel, FakeRealtimeSession
+
+    session = AgentSession(llm=FakeRealtimeModel(), transcript_transform=_redact)
+    agent = Agent(instructions="you are a test agent")
+    committed: list[str] = []
+    session.on("conversation_item_added", lambda ev: committed.append(ev.item.text_content or ""))
+
+    await session.start(agent)
+    try:
+        activity = agent._activity
+        assert activity is not None
+        rt = activity._rt_session
+        assert isinstance(rt, FakeRealtimeSession)
+
+        rt.feed_user_transcription(item_id="item-1", transcript=RAW)
+        await _drain_input_transcription(activity)
+
+        assert REDACTED in _history_text(session), f"redaction missing from history: {committed!r}"
+        assert "123-45-6789" not in _history_text(session), "RAW SSN reached the chat context"
+    finally:
+        await session.aclose()
+
+
+async def test_realtime_seam_does_not_scrub_provider_mirror() -> None:
+    """Documented limitation (cypher round 4): the seam redacts the framework's own chat
+    context, but does NOT scrub the realtime provider's session mirror — the provider
+    transcribed server-side and already holds the raw text. Pin it so the limitation
+    can't silently change without a failing test."""
+    from .fake_realtime import FakeRealtimeModel
+
+    session = AgentSession(llm=FakeRealtimeModel(), transcript_transform=_redact)
+    agent = Agent(instructions="you are a test agent")
+
+    await session.start(agent)
+    try:
+        activity = agent._activity
+        assert activity is not None
+        rt = activity._rt_session
+        rt.feed_user_transcription(item_id="item-1", transcript=RAW)
+        await _drain_input_transcription(activity)
+
+        # framework copy is redacted...
+        assert "123-45-6789" not in _history_text(session), "RAW reached the framework chat ctx"
+        # ...but the provider mirror still holds the raw text (the documented limit)
+        assert "123-45-6789" in _mirror_text(rt), (
+            "provider mirror was scrubbed — the documented limitation changed; "
+            "update the comment/docs and this test together"
+        )
+    finally:
+        await session.aclose()
+
+
 async def test_realtime_unset_transform_commits_inline_and_raw() -> None:
     """Behavior 10 (realtime): with no transform configured, the realtime seam commits
     the raw transcript synchronously and unchanged — the no-op path stays inline (no
