@@ -149,7 +149,8 @@ async def test_handoff_followup_loop_with_preflight(
         t = 0.6 + i * 1.2
         actions.add_user_speech(t, t + 0.9, f"please search {q}", stt_delay=0.1)
         actions.add_llm(
-            "", input=f"please search {q}",
+            "",
+            input=f"please search {q}",
             tool_calls=[_call("search", f'{{"query": "{q}"}}', str(i))],
         )
         actions.add_llm(f"nothing on {q}", input=f"no listings for {q}", duration=0.4)
@@ -157,7 +158,8 @@ async def test_handoff_followup_loop_with_preflight(
 
     pg = {"preemptive_tts": True} if preemptive else {"enabled": False}
     session = create_session(
-        actions, speed_factor=5.0,
+        actions,
+        speed_factor=5.0,
         turn_handling={"preemptive_generation": pg},
         extra_kwargs={"max_tool_steps": 3},
     )

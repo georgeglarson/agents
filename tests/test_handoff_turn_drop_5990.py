@@ -91,9 +91,7 @@ async def test_eot_dropped_during_handoff_window(caplog: pytest.LogCaptureFixtur
         assert committed is True
         assert activity._user_turn_completed_atask is before  # nothing new scheduled
         # ...and the dropped transcript never reached the chat context
-        joined = " ".join(
-            i.text_content or "" for i in agent.chat_ctx.items if i.type == "message"
-        )
+        joined = " ".join(i.text_content or "" for i in agent.chat_ctx.items if i.type == "message")
         assert "transfer me to the specialist" not in joined
         # the drop is logged, not surfaced
         assert any(DROP_LOG in r.message for r in caplog.records)
@@ -122,7 +120,9 @@ class SpecialistAgent(Agent):
 
 class RootAgent(Agent):
     def __init__(self, specialist: SpecialistAgent) -> None:
-        super().__init__(instructions="receptionist; hand off to the specialist on any property ask")
+        super().__init__(
+            instructions="receptionist; hand off to the specialist on any property ask"
+        )
         self._specialist = specialist
 
     @function_tool
@@ -154,9 +154,7 @@ async def test_handoff_followup_tools_execute(caplog: pytest.LogCaptureFixture) 
         "",
         input="search oak road",
         tool_calls=[
-            FunctionToolCall(
-                name="search_listings", arguments='{"query": "oak road"}', call_id="2"
-            )
+            FunctionToolCall(name="search_listings", arguments='{"query": "oak road"}', call_id="2")
         ],
     )
     actions.add_llm("nothing on oak road", input="no listings for oak road")

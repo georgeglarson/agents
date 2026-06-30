@@ -35,7 +35,7 @@ pytestmark = [pytest.mark.plugin("openai")]
 
 SESSION_TIMEOUT = 60
 DROP_LOG = "skipping user input, speech scheduling is paused"
-N_ATTEMPTS = 2
+N_ATTEMPTS = int(os.environ.get("N_ATTEMPTS", "2"))
 
 
 def _item_desc(item: object) -> str:
@@ -80,9 +80,15 @@ async def test_realllm_handoff_followup_loop(caplog: pytest.LogCaptureFixture) -
 
             counts = {"usage": 0, "fte": 0, "created": 0}
             items: list[str] = []
-            session.on("session_usage_updated", lambda _e: counts.__setitem__("usage", counts["usage"] + 1))
-            session.on("function_tools_executed", lambda _e: counts.__setitem__("fte", counts["fte"] + 1))
-            session.on("speech_created", lambda _e: counts.__setitem__("created", counts["created"] + 1))
+            session.on(
+                "session_usage_updated", lambda _e: counts.__setitem__("usage", counts["usage"] + 1)
+            )
+            session.on(
+                "function_tools_executed", lambda _e: counts.__setitem__("fte", counts["fte"] + 1)
+            )
+            session.on(
+                "speech_created", lambda _e: counts.__setitem__("created", counts["created"] + 1)
+            )
             session.on("conversation_item_added", lambda e: items.append(_item_desc(e.item)))
 
             caplog.clear()
@@ -102,8 +108,10 @@ async def test_realllm_handoff_followup_loop(caplog: pytest.LogCaptureFixture) -
                 "drop": dropped,
             }
             results.append(rec)
-            print(f"[realllm {attempt}/{N_ATTEMPTS}] searches={rec['searches']} "
-                  f"usage={rec['usage']} fte={rec['fte']} created={rec['created']} drop={rec['drop']}")
+            print(
+                f"[realllm {attempt}/{N_ATTEMPTS}] searches={rec['searches']} "
+                f"usage={rec['usage']} fte={rec['fte']} created={rec['created']} drop={rec['drop']}"
+            )
             print(f"    conversation: {items}")
     finally:
         monkeypatch_stt.undo()
@@ -140,7 +148,8 @@ async def test_realllm_specialist_standalone_control() -> None:
         actions.add_user_speech(2.6, 3.6, "and also Ash Lane", stt_delay=0.15)
 
         session = create_session(
-            actions, speed_factor=1.0,
+            actions,
+            speed_factor=1.0,
             turn_handling={"preemptive_generation": {"preemptive_tts": True}},
             extra_kwargs={"max_tool_steps": 3},
         )
@@ -149,7 +158,9 @@ async def test_realllm_specialist_standalone_control() -> None:
         items: list[str] = []
         session.on("conversation_item_added", lambda e: items.append(_item_desc(e.item)))
 
-        await asyncio.wait_for(run_session(session, specialist, drain_delay=4), timeout=SESSION_TIMEOUT)
+        await asyncio.wait_for(
+            run_session(session, specialist, drain_delay=4), timeout=SESSION_TIMEOUT
+        )
         print(f"\n[control standalone] searches={specialist.searches}")
         print(f"    conversation: {items}")
         # GREEN now: the same specialist + LLM executes its tools fine without a handoff.
