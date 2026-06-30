@@ -64,7 +64,6 @@ async def resolve_transformed_text(
         result = transform(text, ctx)
         if inspect.isawaitable(result):
             result = await result
-        return result
     except Exception:
         logger.exception(
             "transcript_transform raised; %s",
@@ -73,6 +72,21 @@ async def resolve_transformed_text(
             else f"substituting {REDACTION_PLACEHOLDER!r} (fail-closed)",
         )
         return text if fail_open else REDACTION_PLACEHOLDER
+
+    if not isinstance(result, str):
+        # a buggy transform returning a non-str would set the transcript to that value
+        # (e.g. None), crashing downstream consumers far from the cause. Treat it as a
+        # fault and apply the same fail policy as a raise.
+        logger.error(
+            "transcript_transform returned %s, expected str; %s",
+            type(result).__name__,
+            "passing the raw transcript through (fail_open=True)"
+            if fail_open
+            else f"substituting {REDACTION_PLACEHOLDER!r} (fail-closed)",
+        )
+        return text if fail_open else REDACTION_PLACEHOLDER
+
+    return result
 
 
 async def apply_to_speech_event(

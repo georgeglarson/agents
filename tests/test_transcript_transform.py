@@ -17,6 +17,7 @@ test the framework feature, not the userland `stt_node`-override workaround that
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 
 import pytest
@@ -179,6 +180,33 @@ async def test_interim_and_preflight_are_transformed(ev_type: SpeechEventType) -
     assert ev.alternatives[0].text == REDACTED
 
 
+async def test_non_str_return_is_treated_as_failure() -> None:
+    """Hardening: a buggy transform that returns a non-str (e.g. None) must NOT set
+    `alt.text = None` — that would crash downstream consumers far from the cause. Treat
+    it as a failure: fail-closed substitutes the placeholder, never the raw text."""
+
+    def returns_none(text: str, ctx: object) -> str:
+        return None  # type: ignore[return-value]  # the userland bug we guard against
+
+    ev = _final_event(RAW)
+    await apply_to_speech_event(ev, returns_none, fail_open=False)
+    alt = ev.alternatives[0]
+    assert alt.text == REDACTION_PLACEHOLDER, f"non-str return not guarded: {alt.text!r}"
+    assert alt.words is None
+
+
+async def test_non_str_return_fail_open_passes_raw() -> None:
+    """Hardening (fail-open): a non-str return is a transform fault, so fail-open passes
+    the original text through unchanged rather than committing the bad value."""
+
+    def returns_int(text: str, ctx: object) -> str:
+        return 123  # type: ignore[return-value]
+
+    ev = _final_event(RAW)
+    await apply_to_speech_event(ev, returns_int, fail_open=True)
+    assert ev.alternatives[0].text == RAW
+
+
 async def test_non_transcript_event_untouched() -> None:
     """A non-transcript event (usage, end-of-speech) carries no text to redact and
     must pass through without error."""
@@ -285,6 +313,48 @@ async def test_realtime_transform_preserves_event_order() -> None:
             "the first ssn is [US_SSN]",
             "the second ssn is [US_SSN]",
         ], f"realtime commits out of arrival order: {committed!r}"
+    finally:
+        await _close_test_session(session)
+
+
+async def test_realtime_commit_error_is_logged_not_orphaned(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The realtime commit now runs in a fire-and-forget task. A failure in the commit
+    path must be logged (not vanish) and must not leave an unretrieved task exception —
+    draining the chain returns cleanly, and a subsequent event still commits."""
+
+    async def aredact(text: str, ctx: object) -> str:
+        return _SSN.sub("[US_SSN]", text)
+
+    session = create_session(FakeActions(), extra_kwargs={"transcript_transform": aredact})
+    agent = Agent(instructions="you are a test agent")
+    activity = AgentActivity(agent, session)
+
+    calls = {"n": 0}
+    real_commit = activity._commit_input_transcription
+
+    def flaky_commit(text: str, ev: llm.InputTranscriptionCompleted) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("commit blew up")
+        real_commit(text, ev)
+
+    activity._commit_input_transcription = flaky_commit  # type: ignore[method-assign]
+
+    committed: list[str] = []
+    session.on("conversation_item_added", lambda ev: committed.append(ev.item.text_content or ""))
+
+    try:
+        with caplog.at_level(logging.ERROR, logger="livekit.agents"):
+            activity._on_input_audio_transcription_completed(_realtime_event(RAW, item_id="item-1"))
+            activity._on_input_audio_transcription_completed(
+                _realtime_event("ssn 987-65-4321", item_id="item-2")
+            )
+            await _drain_input_transcription(activity)  # must not raise
+
+        assert any(r.levelno >= logging.ERROR for r in caplog.records), "commit error not logged"
+        assert committed == ["ssn [US_SSN]"], f"chain died after one failure: {committed!r}"
     finally:
         await _close_test_session(session)
 

@@ -1753,14 +1753,22 @@ class AgentActivity(RecognitionHooks):
         fail_open = self._session.options.transcript_transform_fail_open
 
         async def _redact_and_commit() -> None:
-            if prev is not None:
-                # serialize on the predecessor; never let its failure break the chain
-                await asyncio.gather(prev, return_exceptions=True)
-            ctx = TranscriptTransformContext(is_final=ev.is_final, language=None, source="realtime")
-            text = await resolve_transformed_text(
-                transform, ev.transcript, ctx, fail_open=fail_open
-            )
-            self._commit_input_transcription(text, ev)
+            # fire-and-forget task: log and swallow so a commit failure surfaces instead
+            # of vanishing into an unretrieved task exception (this used to run inline
+            # under the sync EventEmitter dispatch). The chain still survives — a
+            # successor's gather(return_exceptions=True) tolerates a predecessor failure.
+            try:
+                if prev is not None:
+                    await asyncio.gather(prev, return_exceptions=True)
+                ctx = TranscriptTransformContext(
+                    is_final=ev.is_final, language=None, source="realtime"
+                )
+                text = await resolve_transformed_text(
+                    transform, ev.transcript, ctx, fail_open=fail_open
+                )
+                self._commit_input_transcription(text, ev)
+            except Exception:
+                logger.exception("error committing redacted realtime transcript")
 
         self._input_transcription_atask = asyncio.create_task(
             _redact_and_commit(), name="_redact_input_transcription"
