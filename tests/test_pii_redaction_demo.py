@@ -25,7 +25,7 @@ from collections.abc import AsyncGenerator, AsyncIterable
 import pytest
 
 from livekit import rtc
-from livekit.agents import Agent, LanguageCode, ModelSettings, TurnHandlingOptions
+from livekit.agents import Agent, AgentSession, LanguageCode, ModelSettings, TurnHandlingOptions
 from livekit.agents.llm.chat_context import ChatContext, ChatMessage
 from livekit.agents.stt import SpeechData, SpeechEvent, SpeechEventType
 
@@ -205,3 +205,45 @@ async def test_redact_transcript_events_scrubs_preflight_interim_and_final() -> 
         assert event.alternatives[0].text == REDACTED
         assert "123-45-6789" not in event.alternatives[0].text
         assert "jane@example.com" not in event.alternatives[0].text
+
+
+# --- #6050: redact PII at rest (end-of-call), from data already in session.history ---
+
+
+def _history_text(session: AgentSession) -> str:
+    """Every committed message's text currently sitting in session.history, joined."""
+    return "\n".join(
+        item.text_content or ""
+        for item in session.history.items
+        if getattr(item, "type", None) == "message"
+    )
+
+
+async def test_end_of_call_redaction_scrubs_pii_at_rest_in_session_history() -> None:
+    """#6050 (redact at rest / end-of-call): a plain agent commits the raw user turn
+    to `session.history`; the end-of-call pass — the `add_shutdown_callback` target,
+    handed the live history ChatContext (agent_session.py:565 returns `self._chat_ctx`,
+    not a copy) — must redact it in place. This proves only the at-rest mechanism;
+    detector accuracy carries the same context-free caveats as `redact()`."""
+    actions = FakeActions()
+    actions.add_user_speech(0.0, 1.0, transcript=RAW)
+    actions.add_llm(content="Understood, noted.", input=RAW)
+    actions.add_tts(0.5)
+
+    session = create_session(actions)
+    # plain agent, NO in-band redaction hook: PII lands raw in the committed history.
+    await run_session(session, Agent(instructions="you are a test agent"))
+
+    # precondition: the raw user turn really is committed at rest in session.history
+    before = _history_text(session)
+    assert "123-45-6789" in before and "jane@example.com" in before, (
+        f"expected raw PII committed to session.history, got: {before!r}"
+    )
+
+    # the #6050 end-of-call pass over the live history context
+    redact_chat_history(session.history)
+
+    after = _history_text(session)
+    assert "[US_SSN]" in after and "[EMAIL]" in after, f"redaction missing: {after!r}"
+    assert "123-45-6789" not in after, f"RAW SSN left at rest in history: {after!r}"
+    assert "jane@example.com" not in after, f"RAW email left at rest in history: {after!r}"
