@@ -1738,12 +1738,17 @@ class AgentActivity(RecognitionHooks):
             )
 
     def _on_input_audio_transcription_completed(self, ev: llm.InputTranscriptionCompleted) -> None:
-        # #6050: redact/transform the realtime transcript before any consumer (captions,
-        # chat ctx, the LLM input) reads it. This handler is a sync `rtc.EventEmitter`
-        # listener, so an async transform can't be awaited inline. With no transform the
-        # path stays fully inline (the common case); with one configured we schedule a
-        # redact-then-commit task chained on the previous one, so async transforms commit
-        # in arrival order rather than whenever each happens to resolve.
+        # #6050: redact/transform the realtime transcript before the framework's own
+        # downstream copies read it — captions, the agent/session chat ctx, recordings,
+        # persisted history, and a handoff to a *different* LLM-of-record. This does NOT
+        # protect the realtime provider itself: it transcribed the audio server-side, so
+        # the raw text already left the box, and the provider's own session context
+        # (e.g. `_rt_session.chat_ctx`) is not scrubbed here. For keeping PII off the
+        # realtime vendor, mute-and-resume or provider-side redaction is the lever.
+        # This handler is a sync `rtc.EventEmitter` listener, so an async transform can't
+        # be awaited inline. With no transform the path stays fully inline (the common
+        # case); with one configured we schedule a redact-then-commit task chained on the
+        # previous one, so async transforms commit in arrival order.
         transform = self._session.options.transcript_transform
         if transform is None:
             self._commit_input_transcription(ev.transcript, ev)
