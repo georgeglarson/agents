@@ -395,9 +395,7 @@ class AgentSession(rtc.EventEmitter[EventTypes], Generic[Userdata_T]):
                 if is_given(tts_text_transforms)
                 else DEFAULT_TTS_TEXT_TRANSFORMS
             ),
-            transcript_transform=(
-                transcript_transform if is_given(transcript_transform) else None
-            ),
+            transcript_transform=(transcript_transform if is_given(transcript_transform) else None),
             transcript_transform_fail_open=transcript_transform_fail_open,
             ivr_detection=ivr_detection,
             use_tts_aligned_transcript=(

@@ -95,6 +95,9 @@ def test_realtime_user_input_transcription_preserves_item_id() -> None:
     captured_events: list[UserInputTranscribedEvent] = []
 
     class DummySession:
+        # no transcript_transform configured -> the seam commits inline (#6050)
+        options = SimpleNamespace(transcript_transform=None, transcript_transform_fail_open=False)
+
         def _user_input_transcribed(self, ev: UserInputTranscribedEvent) -> None:
             captured_events.append(ev)
 

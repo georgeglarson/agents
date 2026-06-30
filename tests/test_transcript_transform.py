@@ -16,13 +16,15 @@ test the framework feature, not the userland `stt_node`-override workaround that
 
 from __future__ import annotations
 
+import asyncio
 import re
 
 import pytest
 
-from livekit.agents import Agent, AgentSession
+from livekit.agents import Agent, AgentSession, llm
 from livekit.agents.stt import SpeechData, SpeechEvent, SpeechEventType
 from livekit.agents.types import TimedString
+from livekit.agents.voice.agent_activity import AgentActivity
 from livekit.agents.voice.transcript_transform import (
     REDACTION_PLACEHOLDER,
     apply_to_speech_event,
@@ -51,6 +53,14 @@ def _history_text(session: AgentSession) -> str:
         for item in session.history.items
         if getattr(item, "type", None) == "message"
     )
+
+
+async def _close_test_session(session: AgentSession) -> None:
+    await session.aclose()
+    audio_output = session.output.audio
+    synchronizer = getattr(audio_output, "_synchronizer", None)
+    if synchronizer is not None:
+        await synchronizer.aclose()
 
 
 async def test_transcript_transform_redacts_final_before_chat_ctx() -> None:
@@ -189,3 +199,115 @@ async def test_unset_transform_leaves_transcript_raw() -> None:
 
     history = _history_text(session)
     assert "123-45-6789" in history, f"raw transcript altered with no transform set: {history!r}"
+
+
+# --- realtime seam (behavior 5): the second internal seam, the realtime model's
+#     server-side transcription handler `_on_input_audio_transcription_completed`.
+#     It runs on a sync `rtc.EventEmitter` listener, so an async transform can't be
+#     awaited inline; the seam schedules an ordered redact-then-commit task (the (b)
+#     design pinned in livekit-6050-build-plan). These drive the handler directly on
+#     a real AgentActivity (the realtime suite is live-provider only — no
+#     FakeRealtimeModel — and the handler body is the unit under change). ---
+
+
+async def _drain_input_transcription(activity: AgentActivity) -> None:
+    """Await the seam's scheduled redact-then-commit chain. The no-op (no transform)
+    path commits inline and sets no task, so this is a no-op there."""
+    task = getattr(activity, "_input_transcription_atask", None)
+    if task is not None:
+        await task
+
+
+def _realtime_event(
+    text: str, *, item_id: str, is_final: bool = True
+) -> llm.InputTranscriptionCompleted:
+    return llm.InputTranscriptionCompleted(item_id=item_id, transcript=text, is_final=is_final)
+
+
+async def test_realtime_async_transform_redacts_before_chat_ctx() -> None:
+    """Behavior 5: a configured (async) transform redacts the realtime transcript
+    before it reaches the chat context AND before it is emitted to caption/transcript
+    consumers. Async is the point of the (b) design — the sync handler must schedule
+    and await the transform, never commit the raw text it was handed."""
+
+    async def aredact(text: str, ctx: object) -> str:
+        return _SSN.sub("[US_SSN]", text)
+
+    session = create_session(FakeActions(), extra_kwargs={"transcript_transform": aredact})
+    agent = Agent(instructions="you are a test agent")
+    activity = AgentActivity(agent, session)
+
+    transcribed: list[str] = []
+    committed: list[str] = []
+    session.on("user_input_transcribed", lambda ev: transcribed.append(ev.transcript))
+    session.on("conversation_item_added", lambda ev: committed.append(ev.item.text_content or ""))
+
+    try:
+        activity._on_input_audio_transcription_completed(_realtime_event(RAW, item_id="item-1"))
+        await _drain_input_transcription(activity)
+
+        assert committed == [REDACTED], f"chat ctx did not get redacted text: {committed!r}"
+        assert transcribed == [REDACTED], f"emitted transcript not redacted: {transcribed!r}"
+        assert all("123-45-6789" not in t for t in transcribed + committed), "RAW SSN leaked"
+    finally:
+        await _close_test_session(session)
+
+
+async def test_realtime_transform_preserves_event_order() -> None:
+    """Behavior 5 (ordering): two final transcripts arrive in order; the first one's
+    transform is slow, the second's fast. A naive per-event `create_task` would let
+    the fast second commit ahead of the slow first and scramble history. The seam
+    must serialize commits so the committed order matches arrival order."""
+
+    async def aredact(text: str, ctx: object) -> str:
+        # first utterance's redaction is slow; second's is immediate
+        if "first" in text:
+            await asyncio.sleep(1.0)
+        return _SSN.sub("[US_SSN]", text)
+
+    session = create_session(FakeActions(), extra_kwargs={"transcript_transform": aredact})
+    agent = Agent(instructions="you are a test agent")
+    activity = AgentActivity(agent, session)
+
+    committed: list[str] = []
+    session.on("conversation_item_added", lambda ev: committed.append(ev.item.text_content or ""))
+
+    try:
+        activity._on_input_audio_transcription_completed(
+            _realtime_event("the first ssn is 123-45-6789", item_id="item-1")
+        )
+        activity._on_input_audio_transcription_completed(
+            _realtime_event("the second ssn is 987-65-4321", item_id="item-2")
+        )
+        await _drain_input_transcription(activity)
+
+        assert committed == [
+            "the first ssn is [US_SSN]",
+            "the second ssn is [US_SSN]",
+        ], f"realtime commits out of arrival order: {committed!r}"
+    finally:
+        await _close_test_session(session)
+
+
+async def test_realtime_unset_transform_commits_inline_and_raw() -> None:
+    """Behavior 10 (realtime): with no transform configured, the realtime seam commits
+    the raw transcript synchronously and unchanged — the no-op path stays inline (no
+    scheduled task, no behavior change for the overwhelming common case)."""
+    session = create_session(FakeActions())  # no transcript_transform
+    agent = Agent(instructions="you are a test agent")
+    activity = AgentActivity(agent, session)
+
+    committed: list[str] = []
+    session.on("conversation_item_added", lambda ev: committed.append(ev.item.text_content or ""))
+
+    try:
+        activity._on_input_audio_transcription_completed(_realtime_event(RAW, item_id="item-1"))
+        # no drain: the unset path must have committed inline, before this line
+        assert committed == [RAW], (
+            f"raw transcript altered or deferred with no transform: {committed!r}"
+        )
+        assert getattr(activity, "_input_transcription_atask", None) is None, (
+            "no-op path scheduled a task; it must stay inline"
+        )
+    finally:
+        await _close_test_session(session)

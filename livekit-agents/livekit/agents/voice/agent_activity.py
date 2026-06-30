@@ -84,6 +84,7 @@ from .generation import (
 )
 from .speech_handle import DEFAULT_INPUT_DETAILS, InputDetails, SpeechHandle
 from .tool_executor import _resolve_async_tool_options, _RunningTasks, _ToolExecutor
+from .transcript_transform import TranscriptTransformContext, resolve_transformed_text
 from .turn import (
     EndpointingOptions,
     PreemptiveGenerationOptions,
@@ -193,6 +194,11 @@ class AgentActivity(RecognitionHooks):
         self._scheduling_atask: asyncio.Task[None] | None = None
         self._user_turn_completed_atask: asyncio.Task[None] | None = None
         self._speech_tasks: list[asyncio.Task[Any]] = []
+
+        # tail of the realtime input-transcription redact-then-commit chain (#6050).
+        # Each scheduled task awaits its predecessor so async transforms commit in
+        # arrival order; None while no transform is configured (the inline path).
+        self._input_transcription_atask: asyncio.Task[None] | None = None
 
         self._preemptive_generation: _PreemptiveGeneration | None = None
         self._preemptive_generation_count: int = 0
@@ -1128,6 +1134,9 @@ class AgentActivity(RecognitionHooks):
             if self._scheduling_atask is not None:
                 await utils.aio.cancel_and_wait(self._scheduling_atask)
 
+            if self._input_transcription_atask is not None:
+                await utils.aio.cancel_and_wait(self._input_transcription_atask)
+
             # session-scoped toolsets are closed by the session; this only closes
             # the agent's own toolsets + MCP — all of which outlive pause
             toolsets = self._mcp_tools + [
@@ -1729,21 +1738,52 @@ class AgentActivity(RecognitionHooks):
             )
 
     def _on_input_audio_transcription_completed(self, ev: llm.InputTranscriptionCompleted) -> None:
+        # #6050: redact/transform the realtime transcript before any consumer (captions,
+        # chat ctx, the LLM input) reads it. This handler is a sync `rtc.EventEmitter`
+        # listener, so an async transform can't be awaited inline. With no transform the
+        # path stays fully inline (the common case); with one configured we schedule a
+        # redact-then-commit task chained on the previous one, so async transforms commit
+        # in arrival order rather than whenever each happens to resolve.
+        transform = self._session.options.transcript_transform
+        if transform is None:
+            self._commit_input_transcription(ev.transcript, ev)
+            return
+
+        prev = self._input_transcription_atask
+        fail_open = self._session.options.transcript_transform_fail_open
+
+        async def _redact_and_commit() -> None:
+            if prev is not None:
+                # serialize on the predecessor; never let its failure break the chain
+                await asyncio.gather(prev, return_exceptions=True)
+            ctx = TranscriptTransformContext(is_final=ev.is_final, language=None, source="realtime")
+            text = await resolve_transformed_text(
+                transform, ev.transcript, ctx, fail_open=fail_open
+            )
+            self._commit_input_transcription(text, ev)
+
+        self._input_transcription_atask = asyncio.create_task(
+            _redact_and_commit(), name="_redact_input_transcription"
+        )
+
+    def _commit_input_transcription(
+        self, transcript: str, ev: llm.InputTranscriptionCompleted
+    ) -> None:
         self._session._user_input_transcribed(
             UserInputTranscribedEvent(
-                transcript=ev.transcript,
+                transcript=transcript,
                 is_final=ev.is_final,
                 item_id=ev.item_id,
             )
         )
 
         if ev.is_final:
-            if self.stt is None and ev.transcript and (amd := self._session._amd) is not None:
-                amd._on_transcript(ev.transcript)
+            if self.stt is None and transcript and (amd := self._session._amd) is not None:
+                amd._on_transcript(transcript)
 
             # TODO: for realtime models, the created_at field is off. it should be set to when the user started speaking.
             # but we don't have that information here.
-            msg = llm.ChatMessage(role="user", content=[ev.transcript], id=ev.item_id)
+            msg = llm.ChatMessage(role="user", content=[transcript], id=ev.item_id)
             self._agent._chat_ctx._upsert_item(msg)
             self._session._conversation_item_added(msg)
 
