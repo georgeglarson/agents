@@ -7,22 +7,28 @@ counts. This harness answers each blocker directly:
      ("skipping user input", agent_activity.py:2120). A follow-up turn skipped in the
      handoff/drain window fires a DIFFERENT line — 2228 or 2262 (inside
      _user_turn_completed_task) — so v3's `drop=0` never meant "no skip". Here we
-     categorize EVERY skip site (2120/2215/2228/2262/2335) separately, and also record
-     whether the turn reached generation and whether the transfer tool was even called.
+     categorize EVERY skip site (2120/2215/2228/2262/2335) separately, and rely on
+     `entered` + `fte` (never a conversation-trace scrape) to see what actually ran.
 
   B2: #5990 is a HANG. v3 caught TimeoutError and `pass`ed, recording nothing. Here we
      record timed_out (bool) + wall-clock duration explicitly, so "hung" is distinct from
      "terminated cleanly with no search".
 
   B3: v3's control differed in wording, gaps, AND turn count. Here treatment and control
-     run the IDENTICAL script (same utterances, same timing, same structure, same agent
-     instructions, same search tool); the ONLY difference is whether `transfer` returns an
-     Agent (→ activity swap / handoff) or a string (→ no swap). That isolates the handoff.
+     run the IDENTICAL script (same utterances, same timing, same structure). The ONLY
+     difference is whether a handoff occurs: treatment enters via a Root that must
+     transfer; control makes the Specialist the entry agent. The Specialist is the sole
+     search-owner in BOTH arms, so its search list is a valid apples-to-apples metric.
 
   B4: v3's `assert any(r["searches"])` PASSES (reads as "not reproduced") the moment one
      attempt executes a search — likely under real-LLM nondeterminism. This is a
      diagnostic: it never asserts an outcome, it prints the full per-attempt distribution.
      Read the mechanism off the data; do not let a green/red mislead.
+
+Run-1 (2026-07-01) was INCONCLUSIVE: an earlier version gave Root a search tool, so the
+model answered without ever transferring and no handoff was exercised (specialist-entered
+0/5). Fixed here — Root has NO search tool and is instructed to transfer any property
+request (the v3 shape that reliably triggered the handoff).
 
 Run (needs an OpenAI key; real LLM latency is the point — do NOT virtualize time):
   OPENAI_API_KEY=sk-... N_ATTEMPTS=5 uv run pytest --plugin openai \
@@ -134,33 +140,27 @@ class _StreamingFakeSTT(FakeSTT):
 
 
 # --- Agents -------------------------------------------------------------------
-# B3: ONE agent class for both arms. Identical instructions, identical `search` tool.
-# The ONLY thing that changes between treatment and control is what `transfer` returns:
-# an Agent (→ handoff/activity-swap) vs a string (→ no swap). Nothing else differs, so a
-# treatment-vs-control asymmetry can only be the handoff.
-
-_SHARED_INSTRUCTIONS = (
-    "You are a real-estate assistant. When the user asks about a property, call the "
-    "search tool with their query. If the user first asks to be connected to a "
-    "specialist, call the transfer tool once."
-)
-
-# module-level marker so an agent's on_enter can announce which activity actually ran
+# module-level marker so an agent's on_enter can announce which activity actually ran.
+# entered == ['root', 'specialist'] means the handoff COMPLETED (specialist activity ran).
 _ENTERED: list[str] = []
 
 
-class Assistant(Agent):
-    """Carries `search`. In the handoff arm this is the specialist reached via transfer;
-    in the control arm the same class (as the front agent) answers directly."""
+class Specialist(Agent):
+    """The ONLY agent that can search. In the handoff arm it is reached via transfer; in
+    the control arm it is the ENTRY agent (identical script, no handoff). Because it owns
+    search in both arms, its search list is a valid apples-to-apples metric (B3)."""
 
-    def __init__(self, name: str, handoff_target: "Assistant | None") -> None:
-        super().__init__(instructions=_SHARED_INSTRUCTIONS)
-        self._name = name
-        self._target = handoff_target
+    def __init__(self) -> None:
+        super().__init__(
+            instructions=(
+                "You are a property specialist. When the user asks about a property, "
+                "call the search tool with their query."
+            )
+        )
         self.searches: list[str] = []
 
     async def on_enter(self) -> None:
-        _ENTERED.append(self._name)
+        _ENTERED.append("specialist")
 
     @function_tool
     async def search(self, ctx: RunContext, query: str) -> str:
@@ -168,12 +168,32 @@ class Assistant(Agent):
         self.searches.append(query)
         return f"no listings found for {query}"
 
+
+class Root(Agent):
+    """Receptionist with NO search tool — forced to hand off any property request.
+
+    Run-1's inconclusive bug was giving Root a search tool: the model answered directly
+    and never transferred, so no handoff was exercised. v3's Root (transfer-only) reliably
+    triggered the handoff; restored here.
+    """
+
+    def __init__(self, specialist: Specialist) -> None:
+        super().__init__(
+            instructions=(
+                "You are a receptionist. You CANNOT search for properties yourself. For "
+                "ANY property request, immediately call the transfer tool to connect the "
+                "user to the specialist."
+            )
+        )
+        self._specialist = specialist
+
+    async def on_enter(self) -> None:
+        _ENTERED.append("root")
+
     @function_tool
-    async def transfer(self, ctx: RunContext):
+    async def transfer(self, ctx: RunContext) -> Agent:
         """Connect the user to the property specialist."""
-        if self._target is not None:
-            return self._target  # Agent -> activity swap (the handoff under test)
-        return "You're already speaking with the specialist."  # str -> no swap
+        return self._specialist  # Agent -> activity swap (the handoff under test)
 
 
 def _item_desc(item: object) -> str:
@@ -199,17 +219,16 @@ def _script() -> FakeActions:
 
 
 async def _run_one(*, handoff: bool, attempt: int, caplog: pytest.LogCaptureFixture) -> dict:
-    """Run one attempt. handoff=True → transfer returns an Agent (swap); False → control."""
+    """Run one attempt. handoff=True → Root must transfer to Specialist; False → Specialist
+    is the entry agent (no handoff). The Specialist is the search-owner in BOTH arms."""
     _ENTERED.clear()
     tasks_before = set(asyncio.all_tasks())
 
+    specialist = Specialist()
     if handoff:
-        specialist = Assistant("specialist", handoff_target=None)
-        entry = Assistant("root", handoff_target=specialist)
-        answer_agent = specialist  # the specialist is where search should run
+        entry: Agent = Root(specialist)  # turn 1 forces transfer; specialist handles follow-ups
     else:
-        entry = Assistant("root", handoff_target=None)
-        answer_agent = entry  # no swap; the same agent answers the follow-ups
+        entry = specialist  # control: specialist is the entry agent, identical script, no handoff
 
     session = create_session(
         _script(),
@@ -253,21 +272,17 @@ async def _run_one(*, handoff: bool, attempt: int, caplog: pytest.LogCaptureFixt
     skips = {
         key: sum(1 for r in caplog.records if msg in r.message) for key, msg in SKIP_LOGS.items()
     }
-    transfer_calls = sum(1 for it in items if it.startswith("TOOLCALL:transfer"))
-    search_calls = sum(1 for it in items if it.startswith("TOOLCALL:search"))
 
     return {
         "arm": "handoff" if handoff else "control",
         "attempt": attempt,
-        "searches": list(answer_agent.searches),
-        "transfer_toolcalls": transfer_calls,  # step 2: did the model even ask to transfer?
-        "search_toolcalls": search_calls,  # did the model even ask to search?
-        "entered": list(_ENTERED),  # which activities actually started (handoff completed?)
-        **counts,  # usage / fte (function_tools_executed) / created (speech_created)
+        "searches": list(specialist.searches),  # specialist owns search in BOTH arms
+        "entered": list(_ENTERED),  # ['root','specialist'] = handoff completed; ['root'] = stranded
+        **counts,  # usage / fte (function_tools_executed — reliable tool-exec count) / created
         **skips,  # B1: per-site skip counts
         "timed_out": timed_out,  # B2: real hang?
         "duration_s": duration_s,
-        "items": items,
+        "items": items,  # NB: conversation trace does NOT include tool calls; rely on fte/searches
     }
 
 
@@ -276,7 +291,6 @@ def _print_attempt(r: dict) -> None:
     skipsum = {k: v for k, v in r.items() if k.startswith("skip_") and v}
     print(
         f"[{r['arm']} {r['attempt']}] searches={r['searches']} "
-        f"transfer_calls={r['transfer_toolcalls']} search_calls={r['search_toolcalls']} "
         f"entered={r['entered']} usage={r['usage']} fte={r['fte']} created={r['created']} "
         f"dur={r['duration_s']}s skips={skipsum or '{}'}{hangtag}"
     )
@@ -289,11 +303,11 @@ async def test_rediagnose_5990(caplog: pytest.LogCaptureFixture) -> None:
 
     Runs N_ATTEMPTS of the handoff arm and N_ATTEMPTS of the identical-script control arm.
     What to read from the output:
-      * control searches non-empty, handoff searches empty  -> asymmetry IS the handoff (B3)
-      * any timed_out=True                                   -> the real HANG occurs (B2)
-      * when a follow-up is lost, which skip_* fired          -> WHERE it's dropped (B1)
-      * transfer_toolcalls==0 on a "stranded" attempt         -> model just didn't transfer,
-                                                                 NOT a framework bug (step 2)
+      * control searches all 3, handoff strands (empty/partial)  -> asymmetry IS the handoff
+      * handoff `entered` lacks 'specialist'                       -> handoff never completed
+      * any timed_out=True                                        -> the real HANG occurs (B2)
+      * when a follow-up is lost, which skip_* fired               -> WHERE it's dropped (B1)
+      * both arms search all 3                                     -> no bug this run (not repro'd)
     """
     monkeypatch_stt = pytest.MonkeyPatch()
     monkeypatch_stt.setattr(fake_session, "FakeSTT", _StreamingFakeSTT)
@@ -313,6 +327,7 @@ async def test_rediagnose_5990(caplog: pytest.LogCaptureFixture) -> None:
 
     def _summary(label: str, rs: list[dict]) -> None:
         no_search = sum(1 for r in rs if not r["searches"])
+        partial = sum(1 for r in rs if 0 < len(r["searches"]) < 3)
         hangs = sum(1 for r in rs if r["timed_out"])
         entered_specialist = sum(1 for r in rs if "specialist" in r["entered"])
         skip_totals: dict[str, int] = {}
@@ -321,8 +336,9 @@ async def test_rediagnose_5990(caplog: pytest.LogCaptureFixture) -> None:
                 if r[k]:
                     skip_totals[k] = skip_totals.get(k, 0) + r[k]
         print(
-            f"  {label}: no-search {no_search}/{len(rs)} · hangs {hangs}/{len(rs)} · "
-            f"specialist-entered {entered_specialist}/{len(rs)} · skips {skip_totals or '{}'}"
+            f"  {label}: no-search {no_search}/{len(rs)} · partial {partial}/{len(rs)} · "
+            f"hangs {hangs}/{len(rs)} · specialist-entered {entered_specialist}/{len(rs)} · "
+            f"skips {skip_totals or '{}'}"
         )
 
     print("\n=== re-diagnosis summary (mechanism, not verdict) ===")
@@ -330,10 +346,10 @@ async def test_rediagnose_5990(caplog: pytest.LogCaptureFixture) -> None:
     _summary("control", control_results)
     print(
         "\nINTERPRET (do NOT claim a repro unless the data proves the mechanism):\n"
-        "  - handoff strands + control clean + a skip_* fired = framework skip (real bug).\n"
-        "  - both arms search fine = no bug this run (model behavior / not reproduced).\n"
-        "  - no hang anywhere = symptom differs from the reporter's HANG; say so honestly.\n"
-        "  - transfer_toolcalls==0 on stranded attempts = model didn't transfer, not a bug."
+        "  - handoff strands/partial + control clean + a skip_* fired = framework skip (real bug).\n"
+        "  - handoff 'entered' lacks 'specialist' = handoff never completed (that IS the failure).\n"
+        "  - both arms search all 3 = no bug this run (model behavior / not reproduced).\n"
+        "  - no hang anywhere = symptom differs from the reporter's HANG; say so honestly."
     )
 
     # B4: assert only that we COLLECTED data, never a particular outcome.
