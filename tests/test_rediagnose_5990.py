@@ -209,8 +209,8 @@ def _item_desc(item: object) -> str:
     return f"{t}:{role}"
 
 
-# IDENTICAL script for both arms (B3). Utterances, gaps, and turn count all match.
-def _script() -> FakeActions:
+# TIGHT: follow-ups arrive right after turn-1 (2.2s/3.6s) — likely mid-swap.
+def _script_tight() -> FakeActions:
     actions = FakeActions()
     actions.add_user_speech(0.5, 1.6, "I need a property on Oak Road", stt_delay=0.15)
     actions.add_user_speech(2.2, 3.1, "now search Elm Street", stt_delay=0.15)
@@ -218,20 +218,27 @@ def _script() -> FakeActions:
     return actions
 
 
-async def _run_one(*, handoff: bool, attempt: int, caplog: pytest.LogCaptureFixture) -> dict:
+# SPACED: same utterances, but follow-ups land WELL AFTER the swap should have settled
+# (9s/15s). If the handoff arm STILL strands here, it's a real bug, not a tight-timing race.
+def _script_spaced() -> FakeActions:
+    actions = FakeActions()
+    actions.add_user_speech(0.5, 1.6, "I need a property on Oak Road", stt_delay=0.15)
+    actions.add_user_speech(9.0, 10.0, "now search Elm Street", stt_delay=0.15)
+    actions.add_user_speech(15.0, 16.0, "and also Ash Lane", stt_delay=0.15)
+    return actions
+
+
+async def _run_one(*, arm: str, handoff: bool, script_fn, attempt: int, caplog) -> dict:
     """Run one attempt. handoff=True → Root must transfer to Specialist; False → Specialist
     is the entry agent (no handoff). The Specialist is the search-owner in BOTH arms."""
     _ENTERED.clear()
     tasks_before = set(asyncio.all_tasks())
 
     specialist = Specialist()
-    if handoff:
-        entry: Agent = Root(specialist)  # turn 1 forces transfer; specialist handles follow-ups
-    else:
-        entry = specialist  # control: specialist is the entry agent, identical script, no handoff
+    entry: Agent = Root(specialist) if handoff else specialist
 
     session = create_session(
-        _script(),
+        script_fn(),
         speed_factor=1.0,  # REAL time — real LLM latency must not be virtualized
         turn_handling={"preemptive_generation": {"preemptive_tts": True}},
         extra_kwargs={"max_tool_steps": 3},
@@ -268,13 +275,17 @@ async def _run_one(*, handoff: bool, attempt: int, caplog: pytest.LogCaptureFixt
     if leftover:
         await asyncio.gather(*leftover, return_exceptions=True)
 
-    # B1: count EACH skip site separately, not just the EOT-drop line.
+    # B1: count EACH skip site separately (getMessage() so interpolation is applied).
     skips = {
-        key: sum(1 for r in caplog.records if msg in r.message) for key, msg in SKIP_LOGS.items()
+        key: sum(1 for r in caplog.records if msg in r.getMessage())
+        for key, msg in SKIP_LOGS.items()
     }
+    # DIAG-EOT/DIAG-GEN traces (temporary agent_activity.py instrumentation) — WHICH agent
+    # activity received each turn + which toolset generated. This is what run-2 couldn't see.
+    diag = [r.getMessage() for r in caplog.records if r.getMessage().startswith("DIAG")]
 
     return {
-        "arm": "handoff" if handoff else "control",
+        "arm": arm,
         "attempt": attempt,
         "searches": list(specialist.searches),  # specialist owns search in BOTH arms
         "entered": list(_ENTERED),  # ['root','specialist'] = handoff completed; ['root'] = stranded
@@ -282,6 +293,7 @@ async def _run_one(*, handoff: bool, attempt: int, caplog: pytest.LogCaptureFixt
         **skips,  # B1: per-site skip counts
         "timed_out": timed_out,  # B2: real hang?
         "duration_s": duration_s,
+        "diag": diag,
         "items": items,  # NB: conversation trace does NOT include tool calls; rely on fte/searches
     }
 
@@ -295,33 +307,42 @@ def _print_attempt(r: dict) -> None:
         f"dur={r['duration_s']}s skips={skipsum or '{}'}{hangtag}"
     )
     print(f"    convo: {r['items']}")
+    for d in r["diag"]:
+        print(f"    {d}")
 
 
 @pytest.mark.skipif(not os.environ.get("OPENAI_API_KEY"), reason="needs OPENAI_API_KEY")
 async def test_rediagnose_5990(caplog: pytest.LogCaptureFixture) -> None:
     """Diagnostic — never asserts an outcome (B4). Prints the mechanism; read it off the data.
 
-    Runs N_ATTEMPTS of the handoff arm and N_ATTEMPTS of the identical-script control arm.
-    What to read from the output:
-      * control searches all 3, handoff strands (empty/partial)  -> asymmetry IS the handoff
-      * handoff `entered` lacks 'specialist'                       -> handoff never completed
-      * any timed_out=True                                        -> the real HANG occurs (B2)
-      * when a follow-up is lost, which skip_* fired               -> WHERE it's dropped (B1)
-      * both arms search all 3                                     -> no bug this run (not repro'd)
+    Three arms, N_ATTEMPTS each:
+      * handoff-tight  — follow-ups at 2.2s/3.6s (likely mid-swap)
+      * handoff-spaced — same utterances at 9s/15s (well after the swap settles)
+      * control        — specialist as entry agent, no handoff (baseline that should work)
+
+    What to read (via the DIAG-EOT/DIAG-GEN traces from the temp instrumentation):
+      * a follow-up's DIAG-EOT shows agent=Root  -> turn mis-routed to the outgoing root
+        (which has no search tool) = the unfenced-window mis-route, WITHOUT a skip-log.
+      * handoff-tight strands but handoff-spaced is clean -> tight-timing swap race.
+      * handoff-spaced ALSO strands -> a real bug independent of timing.
+      * any timed_out=True -> the reporter's HANG; none -> symptom differs, say so.
     """
     monkeypatch_stt = pytest.MonkeyPatch()
     monkeypatch_stt.setattr(fake_session, "FakeSTT", _StreamingFakeSTT)
-    handoff_results: list[dict] = []
-    control_results: list[dict] = []
+    arms = [
+        ("handoff-tight", True, _script_tight),
+        ("handoff-spaced", True, _script_spaced),
+        ("control", False, _script_tight),
+    ]
+    results: dict[str, list[dict]] = {name: [] for name, _, _ in arms}
     try:
-        for attempt in range(1, N_ATTEMPTS + 1):
-            r = await _run_one(handoff=True, attempt=attempt, caplog=caplog)
-            handoff_results.append(r)
-            _print_attempt(r)
-        for attempt in range(1, N_ATTEMPTS + 1):
-            r = await _run_one(handoff=False, attempt=attempt, caplog=caplog)
-            control_results.append(r)
-            _print_attempt(r)
+        for name, handoff, script_fn in arms:
+            for attempt in range(1, N_ATTEMPTS + 1):
+                r = await _run_one(
+                    arm=name, handoff=handoff, script_fn=script_fn, attempt=attempt, caplog=caplog
+                )
+                results[name].append(r)
+                _print_attempt(r)
     finally:
         monkeypatch_stt.undo()
 
@@ -342,15 +363,15 @@ async def test_rediagnose_5990(caplog: pytest.LogCaptureFixture) -> None:
         )
 
     print("\n=== re-diagnosis summary (mechanism, not verdict) ===")
-    _summary("handoff", handoff_results)
-    _summary("control", control_results)
+    for name, _, _ in arms:
+        _summary(name, results[name])
     print(
         "\nINTERPRET (do NOT claim a repro unless the data proves the mechanism):\n"
-        "  - handoff strands/partial + control clean + a skip_* fired = framework skip (real bug).\n"
-        "  - handoff 'entered' lacks 'specialist' = handoff never completed (that IS the failure).\n"
-        "  - both arms search all 3 = no bug this run (model behavior / not reproduced).\n"
+        "  - a follow-up DIAG-EOT with agent=Root = turn mis-routed to the outgoing root.\n"
+        "  - tight strands + spaced clean = tight-timing swap race (matches #5990's window).\n"
+        "  - spaced ALSO strands = real bug independent of timing.\n"
         "  - no hang anywhere = symptom differs from the reporter's HANG; say so honestly."
     )
 
     # B4: assert only that we COLLECTED data, never a particular outcome.
-    assert len(handoff_results) == N_ATTEMPTS and len(control_results) == N_ATTEMPTS
+    assert all(len(v) == N_ATTEMPTS for v in results.values())
