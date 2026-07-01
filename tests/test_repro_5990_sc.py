@@ -174,15 +174,15 @@ async def test_realllm_handoff_followup_stranded(caplog: pytest.LogCaptureFixtur
             counts = {"usage": 0, "fte": 0, "created": 0}
             items: list[str] = []
             session.on(
-                "session_usage_updated", lambda _e: counts.__setitem__("usage", counts["usage"] + 1)
+                "session_usage_updated", lambda _e, c=counts: c.__setitem__("usage", c["usage"] + 1)
             )
             session.on(
-                "function_tools_executed", lambda _e: counts.__setitem__("fte", counts["fte"] + 1)
+                "function_tools_executed", lambda _e, c=counts: c.__setitem__("fte", c["fte"] + 1)
             )
             session.on(
-                "speech_created", lambda _e: counts.__setitem__("created", counts["created"] + 1)
+                "speech_created", lambda _e, c=counts: c.__setitem__("created", c["created"] + 1)
             )
-            session.on("conversation_item_added", lambda e: items.append(_item_desc(e.item)))
+            session.on("conversation_item_added", lambda e, it=items: it.append(_item_desc(e.item)))
 
             caplog.clear()
             with caplog.at_level(logging.WARNING):
