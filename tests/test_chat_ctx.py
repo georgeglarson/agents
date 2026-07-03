@@ -1,3 +1,4 @@
+import logging
 import os
 from typing import Any
 
@@ -696,3 +697,104 @@ def test_responses_assistant_phase_absent_when_not_set():
     assistant_items = [item for item in items if item.get("role") == "assistant"]
     assert assistant_items
     assert all("phase" not in item for item in assistant_items)
+
+
+def _collect_tool_call_inputs(messages: list[dict], provider: str) -> list[Any]:
+    """Collect each tool-call input object from provider-format output.
+
+    Each provider stores it at a fixed path: Anthropic ``tool_use.input``,
+    Google ``function_call.args``, AWS ``toolUse.input``.
+    """
+    found: list[Any] = []
+    for message in messages:
+        if provider == "google":
+            for part in message.get("parts", []):
+                if "function_call" in part:
+                    found.append(part["function_call"]["args"])
+        else:  # anthropic, aws
+            for block in message.get("content", []):
+                if not isinstance(block, dict):
+                    continue
+                if provider == "anthropic" and block.get("type") == "tool_use":
+                    found.append(block["input"])
+                elif provider == "aws" and "toolUse" in block:
+                    found.append(block["toolUse"]["input"])
+    return found
+
+
+# Providers whose to_chat_ctx parses FunctionCall.arguments into a JSON object.
+_JSON_ARG_PROVIDERS = ["anthropic", "google", "aws"]
+
+
+@pytest.mark.parametrize("provider", _JSON_ARG_PROVIDERS)
+@pytest.mark.parametrize(
+    "bad_arguments",
+    [
+        "not json at all",  # bare prose from a fumbling model
+        '{"city": "Paris',  # truncated at max_tokens / interrupted stream
+        '<|python_tag|>{"x": 1}',  # leaked chat-template token
+        "Paris",  # bare scalar, unquoted
+    ],
+)
+def test_to_provider_format_tolerates_malformed_tool_arguments(provider, bad_arguments):
+    """Malformed arguments persist in history; formatting must not raise and degrades to {}."""
+    ctx = ChatContext.empty()
+    ctx.insert(FunctionCall(call_id="c1", name="lookup", arguments=bad_arguments))
+    ctx.insert(FunctionCallOutput(call_id="c1", name="lookup", output="err", is_error=True))
+
+    messages, _ = ctx.to_provider_format(format=provider)  # must not raise
+
+    inputs = _collect_tool_call_inputs(messages, provider)
+    assert inputs == [{}], f"{provider}: expected empty-object fallback, got {inputs}"
+
+
+@pytest.mark.parametrize("provider", _JSON_ARG_PROVIDERS)
+def test_to_provider_format_valid_tool_arguments_unchanged(provider):
+    """Valid JSON arguments must still be parsed into the object the model sent."""
+    ctx = ChatContext.empty()
+    ctx.insert(FunctionCall(call_id="c1", name="lookup", arguments='{"city": "Paris"}'))
+    ctx.insert(FunctionCallOutput(call_id="c1", name="lookup", output="sunny", is_error=False))
+
+    messages, _ = ctx.to_provider_format(format=provider)
+
+    inputs = _collect_tool_call_inputs(messages, provider)
+    assert inputs == [{"city": "Paris"}], f"{provider}: got {inputs}"
+
+
+@pytest.mark.parametrize("provider", _JSON_ARG_PROVIDERS)
+@pytest.mark.parametrize(
+    "non_object",
+    [
+        "[]",  # valid JSON array
+        "null",  # valid JSON null
+        '"Paris"',  # valid JSON string
+        "42",  # valid JSON number
+    ],
+)
+def test_to_provider_format_non_object_tool_arguments_become_empty(provider, non_object):
+    """Valid JSON that isn't an object (array, null, scalar) still degrades to {}."""
+    ctx = ChatContext.empty()
+    ctx.insert(FunctionCall(call_id="c1", name="lookup", arguments=non_object))
+    ctx.insert(FunctionCallOutput(call_id="c1", name="lookup", output="err", is_error=True))
+
+    messages, _ = ctx.to_provider_format(format=provider)
+
+    inputs = _collect_tool_call_inputs(messages, provider)
+    assert inputs == [{}], (
+        f"{provider}: expected empty-object fallback for {non_object!r}, got {inputs}"
+    )
+
+
+def test_to_provider_format_malformed_arguments_logs_diagnostics(caplog):
+    """The empty-object fallback warns once with the call_id and tool name for correlation."""
+    ctx = ChatContext.empty()
+    ctx.insert(FunctionCall(call_id="c-42", name="lookup", arguments="not json"))
+    ctx.insert(FunctionCallOutput(call_id="c-42", name="lookup", output="err", is_error=True))
+
+    caplog.set_level(logging.WARNING, logger="livekit.agents")
+    ctx.to_provider_format(format="anthropic")
+
+    warnings = [r for r in caplog.records if "could not parse stored tool call" in r.getMessage()]
+    assert len(warnings) == 1
+    assert warnings[0].call_id == "c-42"
+    assert warnings[0].tool_name == "lookup"

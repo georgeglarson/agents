@@ -1,12 +1,58 @@
 from __future__ import annotations
 
+import json
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from typing import Any
 
 from livekit.agents import llm
 from livekit.agents.log import logger
 
 _DEFAULT_INLINE_INSTRUCTIONS_TEMPLATE = "<instructions>\n{content}\n</instructions>"
+
+
+def parse_tool_call_arguments(fnc_call: llm.FunctionCall) -> dict[str, Any]:
+    """Parse a stored tool call's raw arguments into a provider-ready object.
+
+    ``FunctionCall.arguments`` holds the model's raw output and is canonicalized to
+    valid JSON only when a tool call parses successfully (see
+    ``prepare_function_arguments``). Arguments that never parse, such as
+    unrecoverable output from a small model or a history assembled outside the
+    execution path, persist verbatim; formatting that history for a provider on a
+    later turn must tolerate the non-JSON string rather than raise.
+
+    Anything that is not a JSON object falls back to an empty object, which degrades
+    gracefully without fabricating arguments the model never sent.
+
+    Args:
+        fnc_call: The stored function call whose ``arguments`` are being formatted.
+
+    Returns:
+        The parsed arguments object, or an empty dict when the stored arguments are
+        missing, malformed, or not a JSON object.
+    """
+    arguments = fnc_call.arguments
+    if not arguments:
+        return {}
+
+    try:
+        parsed = json.loads(arguments)
+    except json.JSONDecodeError:
+        parsed = None
+
+    if isinstance(parsed, dict):
+        return parsed
+
+    logger.warning(
+        "could not parse stored tool call arguments into an object while formatting "
+        "the chat context for a provider; falling back to an empty object",
+        extra={
+            "call_id": fnc_call.call_id,
+            "tool_name": fnc_call.name,
+            "arguments": arguments[:500],
+        },
+    )
+    return {}
 
 
 def convert_mid_conversation_instructions(
